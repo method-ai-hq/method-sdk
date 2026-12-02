@@ -25,7 +25,7 @@ import { removeTree, writePrivateJson } from './files.js';
 import { configRoot } from './computer-settings.js';
 import { ownKeyForRoom } from './own-model-key.js';
 import type { Literal } from './compare-literal.js';
-import { clientOf, linkCells, readAccount, readAnswers, saveComparison, sendLiteral, sendPlan, sendStage, uploadSignedIn, uploadText, type Account, type PageAnswers, type PlannedCell } from './compare-account.js';
+import { clientOf, linkCells, linkCellsTo, readAccount, readAnswers, saveComparison, sendLiteral, sendPlan, sendStage, textRef, uploadSignedIn, uploadText, uploadTextTo, type Account, type PageAnswers, type PlannedCell } from './compare-account.js';
 import { ensureLocalServer, registerLocalRun } from './local-server.js';
 import { correctionCaseId } from './improve.js';
 import { FIX_LIMIT_MS, paragraphs, textPlaces, writtenFile } from './learner.js';
@@ -48,7 +48,7 @@ export const noteParts = ['question', 'arms', 'same_for_both', 'inputs', 'treatm
 const measureSchema = z.strictObject({
   name: text.describe('A short name for the number, for example "corrected items right".'),
   description: text.optional().describe('What the number is, in plain words, as the page shows it.'),
-  code: text.optional().describe('A script (.mjs, .js or .py) that reads {input, output, expected, run_dir, artifacts, probe} as JSON on stdin and prints {"score": NUMBER}, or {"score": null} for an input that it does not measure. probe: a project arm\'s answer to the treatment\'s probe at the run\'s checkpoint, or null.'),
+  code: text.optional().describe('A script (.mjs, .js or .py) that reads {input, output, expected, run_dir, artifacts, probe} as JSON on stdin and prints {"score": NUMBER}, or {"score": null} for an input that it does not measure (add "reason": WHY and the page says why). It can also print its items, {"items": [{"id", "expected", "given", "right", "note"}]}: the page then lists each wrong answer with the right answer beside it. probe: a project arm\'s answer to the treatment\'s probe at the run\'s checkpoint, or null.'),
   rubric: z.array(text).min(1).optional().describe('Sentences that must be true of the output. The judge marks each one met, partly or not met; the score is the mean (partly counts as half).'),
   checklist: z.literal('expected').optional().describe('expected: each input\'s checklist is its expected answer, a list of items. Each item is a criterion for that input only. The judge marks each one met, partly or not met.'),
   covered: z.boolean().optional().describe('With checklist: expected, true scores only the items that a correction given so far covers (an item names its events in covered_by).'),
@@ -1272,7 +1272,8 @@ async function reviewed(literal: Literal, file: string, account: Account): Promi
  * continues from that draft (the account answers the same version for the same spec).
  */
 export async function publishComparison(args: string[]) {
-  if (args.length !== 2) throw Error('Use method publish NAME.compare. It takes no options: it saves the comparison as a draft for review and runs nothing.');
+  if (args.length === 3 && args[2] === '--records') return sendRecordsAgain(args[1]!);
+  if (args.length !== 2) throw Error('Use method publish NAME.compare to save the comparison as a draft for review, or method publish NAME.compare --records to send the kept records of the version that ran to its page again. Neither runs anything.');
   const compiled = await compileComparison(args[1]!, { strict: true });
   const account = compiled.account!, file = basename(authoringPath(args[1]!)), page = compiled.page;
   const todo = pageToDo(page), change = page?.answers.some(answer => answer.change);
@@ -1282,6 +1283,56 @@ export async function publishComparison(args: string[]) {
     : 'This version has already run. Change the file to make a new draft.';
   process.stdout.write(JSON.stringify({ comparison_id: account.comparison_id, version_number: account.version_number, stage: account.stage, url: account.url,
     ...(page ? { questions_open: page.open } : {}), ...(todo.length ? { answers: todo } : {}), next }, null, 2) + '\n');
+}
+
+/**
+ * `method publish NAME.compare --records`: send this computer's kept records of the version that ran to its page again:
+ * each run's transcript, final result and treatment, and each grade's numbers, verdicts, what the grader saw, and what
+ * each measure printed for its items (the right answer beside what the run gave) or why it did not score the run. It
+ * reads the records in the comparison folder as they are. It checks no file, saves no version, runs no agent and grades
+ * nothing again, so the page of a comparison that ran with an older CLI gets what a newer page shows. A record whose
+ * content stays on this computer, whose run the workspace does not have, or that the version does not plan is left out
+ * and counted.
+ */
+async function sendRecordsAgain(file: string) {
+  const folder = comparisonFolder(file), account = readAccount(folder);
+  if (!account) throw Error(`${basename(file)} has no records to send: it has not run on this computer while signed in. Run it first: method run ${basename(file)}`);
+  const cells = join(folder, 'cells');
+  const records = (existsSync(cells) ? readdirSync(cells) : []).filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => readRecord(folder, name.slice(0, -5))).filter(record => record && typeof record.key === 'string');
+  const count = { runs: 0, grades: 0, with_items: 0, on_this_computer: 0, not_saved: 0, not_in_this_version: 0 };
+  const status = (error: unknown) => (error as { status?: number }).status, said = (error: unknown) => (error as Error).message;
+  // A cell that this version does not plan belongs to another version of the file; its page is that version's.
+  const send = async (cell: Record<string, unknown>) => {
+    try { await linkCellsTo(account, [cell]); return true; }
+    catch (error) { if (status(error) === 409 && /not in this version's plan/.test(said(error))) { count.not_in_this_version++; return false; } throw error; }
+  };
+  for (const record of records.filter(record => record.target === undefined)) {
+    const saved = savedHere(folder, record.key);
+    if (!saved) { count.not_saved++; continue; }
+    if (saved.device) { count.on_this_computer++; continue; }
+    const transcriptText = record.transcript_jsonl && existsSync(record.transcript_jsonl) ? readFileSync(record.transcript_jsonl, 'utf8') : null;
+    const text = resultText(record.result), result = text === null ? null : await uploadTextTo(account, text);
+    const cell = { key: record.key, run_id: saved.run_id, ...(transcriptText !== null ? { transcript: textRef(transcriptText) } : {}), ...(result ? { result } : {}), ...(record.treatment_note ? { treatment_note: record.treatment_note } : {}) };
+    let sent: boolean;
+    // The account usually has the transcript already; it goes up again only when the account says it lacks a file.
+    try { sent = await send(cell); }
+    catch (error) { if (status(error) !== 409 || transcriptText === null || !/result files first/.test(said(error))) throw error; await uploadTextTo(account, transcriptText); sent = await send(cell); }
+    if (sent) count.runs++;
+  }
+  for (const record of records.filter(record => record.target !== undefined)) {
+    const saved = savedHere(folder, record.target);
+    if (!saved) { count.not_saved++; continue; }
+    const measures = Object.fromEntries([...Object.entries(record.scores ?? {}), ...(typeof record.usage === 'number' ? [['Usage per correction', record.usage]] : [])].filter(([, value]) => typeof value === 'number' && Number.isFinite(value)));
+    if (saved.device) { if (await send({ key: record.key, measures })) count.grades++; count.on_this_computer++; continue; }
+    const detail = gradeDetail(record), seen = typeof record.seen === 'string' ? await uploadTextTo(account, record.seen) : null;
+    if (await send({ key: record.key, measures, ...(record.verdicts?.length ? { verdicts: record.verdicts } : {}), ...(seen ? { seen } : {}), ...detail })) { count.grades++; if (detail.items) count.with_items++; }
+  }
+  const left = [count.on_this_computer && `${count.on_this_computer} keep their content on this computer`, count.not_saved && `${count.not_saved} are not saved in this workspace`,
+    count.not_in_this_version && `${count.not_in_this_version} belong to another version of the file`].filter(Boolean);
+  process.stdout.write(JSON.stringify({ comparison_id: account.comparison_id, version_number: account.version_number, url: account.url,
+    sent: { runs: count.runs, grades: count.grades, grades_with_items: count.with_items }, ...(left.length ? { left_out: left } : {}),
+    next: count.with_items ? 'The page now lists each wrong answer with the right answer beside it. Give the user the link.'
+      : 'No measure printed items, so the page cannot list the wrong answers one by one. A code measure prints them as {"score": N, "items": [{"id": ITEM, "expected": ..., "given": ..., "right": true or false}]}.' }, null, 2) + '\n');
 }
 
 /**
@@ -2498,7 +2549,14 @@ async function linkRun(folder: string, record: any) {
     return;
   }
   const transcript = record.transcript_jsonl ? await uploadText(folder, readFileSync(record.transcript_jsonl, 'utf8')) : null;
-  await linkCells(folder, [{ key: record.key, run_id: saved.run_id, ...(transcript ? { transcript } : {}), ...(record.treatment_note ? { treatment_note: record.treatment_note } : {}) }]);
+  const text = resultText(record.result), result = text === null ? null : await uploadText(folder, text);
+  await linkCells(folder, [{ key: record.key, run_id: saved.run_id, ...(transcript ? { transcript } : {}), ...(result ? { result } : {}), ...(record.treatment_note ? { treatment_note: record.treatment_note } : {}) }]);
+}
+/** A run's final result as the page shows it at the top of the run: text as it is, anything else as JSON with spaces added. Null without a result. */
+export function resultText(result: unknown): string | null {
+  if (result === null || result === undefined) return null;
+  const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+  return text.trim() ? text.slice(0, 1_000_000) : null;
 }
 
 /** Every agent attempt of a run, oldest first, as one transcript: entries numbered again from 0 across the attempts. */
@@ -2905,7 +2963,43 @@ async function linkGrade(folder: string, record: any) {
     return;
   }
   const seen = record.seen === null ? null : await uploadText(folder, record.seen);
-  await linkCells(folder, [{ key: record.key, measures, ...(record.verdicts.length ? { verdicts: record.verdicts } : {}), ...(seen ? { seen } : {}) }]);
+  await linkCells(folder, [{ key: record.key, measures, ...(record.verdicts.length ? { verdicts: record.verdicts } : {}), ...(seen ? { seen } : {}), ...gradeDetail(record) }]);
+}
+const ITEMS_PER_MEASURE = 200, ITEM_TEXT = 2000, ITEMS_TEXT = 300_000;
+/**
+ * What a code measure printed beside its score, as the comparison page shows it:
+ * - items: {"items": [{"id" | "item" | "question": ITEM, "expected": ..., "given": ..., "right": true | false | null, "note": WHY}]}.
+ *   right: null means the measure did not score this item for this run. note says in a few words why it is wrong.
+ * - not_scored: with {"score": null}, the measure's "reason" in words.
+ * A value that is not text is sent as JSON. A long text is cut.
+ */
+export function measureDetail(printed: string | undefined): { items?: Array<{ id: string; expected: string | null; given: string | null; right: boolean | null; note?: string }>; not_scored?: string } {
+  let value: any;
+  try { value = printed ? JSON.parse(printed) : null; } catch { return {}; }
+  if (!value || typeof value !== 'object') return {};
+  const text = (v: unknown) => v === null || v === undefined ? null : (typeof v === 'string' ? v : JSON.stringify(v)).slice(0, ITEM_TEXT);
+  const out: ReturnType<typeof measureDetail> = {};
+  if (value.score === null && typeof value.reason === 'string' && value.reason.trim()) out.not_scored = value.reason.trim().slice(0, 500);
+  const key = Array.isArray(value.items) ? ['id', 'item', 'question'].find(k => value.items.some((item: any) => item && item[k] !== undefined)) : undefined;
+  if (key) {
+    const items = value.items.filter((item: any) => item && item[key] !== undefined && String(item[key]).trim()).slice(0, ITEMS_PER_MEASURE).map((item: any) => {
+      const note = typeof item.note === 'string' && item.note.trim() ? item.note.trim().slice(0, 500) : undefined;
+      return { id: String(item[key]).trim().slice(0, 200), expected: text(item.expected), given: text(item.given), right: item.right === true ? true : item.right === false ? false : null, ...(note ? { note } : {}) };
+    });
+    if (items.length) out.items = items;
+  }
+  return out;
+}
+/** The items and the reasons of a grade's code measures, by measure name. Items that would be too much text for one cell are left out, last measure first. */
+export function gradeDetail(record: { printed?: Record<string, string> }) {
+  const items: Record<string, NonNullable<ReturnType<typeof measureDetail>['items']>> = {}, notScored: Record<string, string> = {};
+  for (const [name, printed] of Object.entries(record.printed ?? {})) {
+    const detail = measureDetail(printed);
+    if (detail.items) items[name] = detail.items;
+    if (detail.not_scored) notScored[name] = detail.not_scored;
+  }
+  while (JSON.stringify(items).length > ITEMS_TEXT) delete items[Object.keys(items).at(-1)!];
+  return { ...(Object.keys(items).length ? { items } : {}), ...(Object.keys(notScored).length ? { not_scored: notScored } : {}) };
 }
 /** What a code measure reads on stdin for one run. */
 export const measureStdin = (run: { input: string; result: unknown; run_dir?: string; artifacts?: string; probe?: string | null }, expected: unknown) =>

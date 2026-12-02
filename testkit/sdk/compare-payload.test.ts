@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 // What a comparison sends to the account: the spec of each version and each stage, captured in place of the account.
-const sent = vi.hoisted(() => ({ specs: [] as any[], stages: [] as any[], cells: [] as any[], plans: [] as any[][], linked: new Set<string>() }));
+const sent = vi.hoisted(() => ({ specs: [] as any[], stages: [] as any[], cells: [] as any[], plans: [] as any[][], linked: new Set<string>(),
+  again: [] as any[], files: new Set<string>(), refuse: new Set<string>(), uploads: 0 }));
 // Saving a run to the account: refused (as a frozen copy's save was before SDK 0.22.3) while saving.fail is true.
 const saving = vi.hoisted(() => ({ fail: false, finished: [] as string[] }));
 vi.mock('../../packages/sdk/src/versions.js', async original => ({ ...(await original() as any),
@@ -41,9 +42,18 @@ vi.mock('../../packages/sdk/src/compare-account.js', async original => {
       return existsSync(joined(folder, 'account.json')) ? new Set(cells.filter(c => !sent.linked.has(c.key)).map(c => c.key)) : null;
     },
     linkCells: async (_folder: string, cells: any[]) => { sent.cells.push(...cells); for (const cell of cells) sent.linked.add(cell.key); },
+    // method publish NAME.compare --records: the account refuses a cell that its version does not plan, and a file it lacks.
+    linkCellsTo: async (_account: unknown, cells: any[]) => {
+      for (const cell of cells) {
+        if (sent.refuse.has(cell.key)) throw Object.assign(Error("409: Cell is not in this version's plan. Send the plan first."), { status: 409 });
+        if (cell.transcript && !sent.files.has(cell.transcript.sha256)) throw Object.assign(Error('409: Upload the transcript, the result and what the grader saw as result files first.'), { status: 409 });
+      }
+      sent.again.push(...cells);
+    },
+    uploadTextTo: async (_account: unknown, text: string) => { sent.files.add(hash(text).sha256); sent.uploads++; return hash(text); },
     uploadSignedIn: async (text: string) => hash(text), uploadText: async (_folder: string, text: string) => hash(text) };
 });
-const { compareStage, compileComparison, delivery, fullChecking } = await import('../../packages/sdk/src/compare.js');
+const { compareStage, compileComparison, delivery, fullChecking, gradeDetail, measureDetail, publishComparison } = await import('../../packages/sdk/src/compare.js');
 
 const roots: string[] = [];
 const deliver = delivery.deliver, fullCheck = fullChecking.check;
@@ -221,4 +231,91 @@ it('a finished run that another workspace has is saved to the comparison\'s work
   saving.finished.length = 0;
   await trial();
   expect(saving.finished).toHaveLength(0);
+}, 600_000);
+
+it('reads what a measure printed beside its score: its items with the right answer, the answer given and a reason, and why it did not score a run', () => {
+  expect(measureDetail(JSON.stringify({ score: 0.5, items: [
+    { id: 'Invoice 7', expected: 'ACME: 10.00', given: 'ACME: 12.00', right: false, note: ' amount includes the old balance ' },
+    { question: 2, expected: { vendor: 'ACME' }, given: null, right: true }, { id: 'Due date', expected: '2026-11-30', given: null, right: null }, { expected: 'no ID' }] }))).toEqual({ items: [
+    { id: 'Invoice 7', expected: 'ACME: 10.00', given: 'ACME: 12.00', right: false, note: 'amount includes the old balance' },
+    { id: 'Due date', expected: '2026-11-30', given: null, right: null }] });
+  // The ID is the first of id, item and question that any item has; a value that is not text is sent as JSON.
+  expect(measureDetail(JSON.stringify({ score: 1, items: [{ question: 2, expected: { vendor: 'ACME' }, given: 3, right: true }] }))).toEqual({ items: [{ id: '2', expected: '{"vendor":"ACME"}', given: '3', right: true }] });
+  expect(measureDetail(JSON.stringify({ score: null, reason: 'The record has no due date.' }))).toEqual({ not_scored: 'The record has no due date.' });
+  expect(measureDetail('0.5')).toEqual({});
+  expect(measureDetail('not JSON')).toEqual({});
+  expect(measureDetail(undefined)).toEqual({});
+  // Long answers are cut, and a grade whose items are too much text for one cell leaves out its last measures.
+  const long = JSON.stringify({ score: 0, items: Array.from({ length: 300 }, (_, i) => ({ id: `i${i}`, expected: 'x'.repeat(5000), given: 'y', right: false })) });
+  expect(measureDetail(long).items).toHaveLength(200);
+  expect(measureDetail(long).items![0]!.expected).toHaveLength(2000);
+  expect(Object.keys(gradeDetail({ printed: { first: JSON.stringify({ score: 0, items: [{ id: 'a', expected: 'b', given: 'c', right: false }] }), second: long } }).items!)).toEqual(['first']);
+});
+
+it('sends each grade with its measures\' items and each run with its final result, and method publish NAME.compare --records sends the kept records again without running or grading', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'method-compare-records-'));
+  roots.push(root);
+  for (const [arm, factor] of [['a', 1], ['b', 2]] as const) {
+    mkdirSync(join(root, arm));
+    writeFileSync(join(root, arm, 'agent.method'), JSON.stringify({ format: 'method/3.4', name: `Agent ${arm}`, goal: 'Answer.', inputs: { n: { type: 'number' } },
+      steps: { answer: { in: { n: 'inputs.n' }, do: { kind: 'run', runtime: 'node', entrypoint: 'answer.mjs' }, out: { value: { type: 'number' } } } }, result: 'value' }));
+    writeFileSync(join(root, arm, 'answer.mjs'), `import{readFileSync,appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(join(root, 'ran'))},'x');const{n}=JSON.parse(readFileSync(0,'utf8'));console.log(JSON.stringify({value:n*${factor}}))`);
+  }
+  // The right answer is 2 times the input. "double" prints its item; "even" does not score an odd answer, and says why.
+  writeFileSync(join(root, 'double.mjs'), `import{readFileSync,appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(join(root, 'graded'))},'x');const{input,output}=JSON.parse(readFileSync(0,'utf8'));
+const n=JSON.parse(readFileSync(input,'utf8')).n,right=output===n*2;console.log(JSON.stringify({score:right?1:0,items:[{id:'Number '+n,expected:String(n*2),given:String(output),right,...(right?{}:{note:'not doubled'})}]}))`);
+  writeFileSync(join(root, 'even.mjs'), `import{readFileSync}from'node:fs';const{output}=JSON.parse(readFileSync(0,'utf8'));console.log(JSON.stringify(output%2?{score:null,reason:'The answer is odd.'}:{score:1}))`);
+  mkdirSync(join(root, 'inputs'));
+  for (const [id, n] of [['one', 1], ['two', 2]] as const) writeFileSync(join(root, 'inputs', `${id}.json`), JSON.stringify({ n }));
+  const file = join(root, 'numbers.compare');
+  writeFileSync(file, JSON.stringify({ question: 'Which agent doubles the number?', arms: { a: 'a/agent.method', b: 'b/agent.method' }, difference: 'The factor.',
+    inputs: ['inputs/one.json', 'inputs/two.json'], measure: { name: 'double', code: 'double.mjs' }, other_measures: [{ name: 'even', description: 'The answer is even.', code: 'even.mjs' }],
+    rule: { margin: 0.1, min_runs: 1 }, runs: 1 }));
+  const { inputs, folder } = await compileComparison(file);
+  writeFileSync(join(folder, 'account.json'), JSON.stringify({ server: 'https://app.example.test', config_dir: root, account: 'user_legal:org_legal', cache_dir: root, comparison_id: `cmp_${'e'.repeat(32)}`, version_number: 1, stage: 'done', url: 'https://app.example.test/comparisons/cmp', spec_digest: '' }));
+  const comparison = JSON.parse(readFileSync(inputs, 'utf8')).comparison;
+  sent.linked.clear(); sent.cells.length = 0; sent.again.length = 0; sent.files.clear(); sent.refuse.clear(); sent.uploads = 0;
+  const planned = await compareStage('trial_plan', { comparison });
+  const runs: string[] = [];
+  for (const cell of planned.trial_cells as string[]) runs.push((await compareStage('trial_cell', { cell })).trial_run as string);
+  for (const item of (await compareStage('trial_gather', { comparison, trial_runs: runs, trial_done: planned.trial_done })).trial_graded as string[]) await compareStage('trial_grade', { item });
+  const plan = sent.plans.at(-1)!, cellOf = (arm: string, input: string, kind: string, list: any[]) => list.find(c => c.key === plan.find(p => p.arm === arm && p.input === `inputs/${input}.json` && p.kind === kind && p.repeat === 0)!.key);
+  const text = (value: string) => ({ sha256: createHash('sha256').update(value).digest('hex'), bytes: Buffer.byteLength(value) });
+  // As the comparison runs: a run goes up with its final result, and a grade with each measure's items and reasons.
+  expect(cellOf('a', 'one', 'run', sent.cells)).toMatchObject({ result: text('1') });
+  expect(cellOf('a', 'one', 'grade', sent.cells)).toEqual({ key: expect.any(String), measures: { double: 0 }, not_scored: { even: 'The answer is odd.' },
+    items: { double: [{ id: 'Number 1', expected: '2', given: '1', right: false, note: 'not doubled' }] } });
+  expect(cellOf('b', 'two', 'grade', sent.cells)).toEqual({ key: expect.any(String), measures: { double: 1, even: 1 }, items: { double: [{ id: 'Number 2', expected: '4', given: '4', right: true }] } });
+
+  // The records again, later: every run and grade of this computer, from the kept records. The account has no
+  // transcript yet, so each goes up when the account asks for it; a cell of another version is left out.
+  const ran = readFileSync(join(root, 'ran'), 'utf8'), graded = readFileSync(join(root, 'graded'), 'utf8');
+  const other = plan.find(p => p.arm === 'b' && p.kind === 'grade' && p.repeat === 1)!.key;
+  sent.refuse.add(other);
+  // These agents are scripts, which leave no transcript. One run gets one, as an agent's run has.
+  const withTranscript = join(folder, 'cells', `${cellOf('a', 'one', 'run', plan).key}.json`);
+  writeFileSync(join(root, 'transcript.jsonl'), '{"i":0,"role":"user","kind":"prompt","text":"Double 1."}\n');
+  writeFileSync(withTranscript, JSON.stringify({ ...JSON.parse(readFileSync(withTranscript, 'utf8')), transcript_jsonl: join(root, 'transcript.jsonl') }));
+  const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  let printed = '';
+  try { await publishComparison(['publish', file, '--records']); printed = out.mock.calls.map(call => String(call[0])).join(''); } finally { out.mockRestore(); }
+  const said = JSON.parse(printed);
+  const runCells = plan.filter(p => p.kind === 'run'), gradeCells = plan.filter(p => p.kind === 'grade');
+  expect(said).toMatchObject({ version_number: 1, sent: { runs: runCells.length, grades: gradeCells.length - 1, grades_with_items: gradeCells.length - 1 }, left_out: ['1 belong to another version of the file'] });
+  expect(said.next).toMatch(/^The page now lists each wrong answer/);
+  expect(cellOf('a', 'one', 'run', sent.again)).toMatchObject({ run_id: expect.stringMatching(/^[0-9a-f-]{36}$/), result: text('1'), transcript: { sha256: expect.any(String) } });
+  expect(cellOf('a', 'one', 'grade', sent.again)).toEqual(cellOf('a', 'one', 'grade', sent.cells));
+  expect(sent.again.map(c => c.key).sort()).toEqual(plan.map(p => p.key).filter(key => key !== other).sort());
+  // A second time the account has every transcript: only the small results go up.
+  const uploads = sent.uploads;
+  sent.again.length = 0; sent.uploads = 0;
+  const quiet = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  try { await publishComparison(['publish', file, '--records']); } finally { quiet.mockRestore(); }
+  expect(uploads).toBe(runCells.length + 1);
+  expect(sent.uploads).toBe(runCells.length);
+  expect(readFileSync(join(root, 'ran'), 'utf8')).toBe(ran);
+  expect(readFileSync(join(root, 'graded'), 'utf8')).toBe(graded);
+  // A comparison that never ran here has nothing to send.
+  writeFileSync(join(root, 'new.compare'), readFileSync(file, 'utf8'));
+  await expect(publishComparison(['publish', join(root, 'new.compare'), '--records'])).rejects.toThrow(/has no records to send/);
 }, 600_000);

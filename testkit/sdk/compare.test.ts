@@ -865,7 +865,8 @@ it('method publish NAME.compare saves the comparison as a draft with its inputs 
   // method run of the same file saves the same spec, so the account answers the same draft.
   await comparisonRunArgs(['run', file]);
   expect(sent[3]!.body).toEqual(sent[0]!.body);
-  await expect(methodMain(['publish', file, '--reason', 'x'])).rejects.toThrow('It takes no options');
+  // The one option of a comparison file is --records; any other is refused with both forms.
+  await expect(methodMain(['publish', file, '--reason', 'x'])).rejects.toThrow('Use method publish NAME.compare to save the comparison as a draft for review, or method publish NAME.compare --records');
 });
 
 it('prints the answers on the comparison page for the agent, holds the run while an answer changes the file, and takes the approvals from the page', async () => {

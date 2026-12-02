@@ -163,6 +163,22 @@ export async function linkCells(folder: string, cells: Array<Record<string, unkn
   if (cells.length) await report(folder, '/cells', { cells });
 }
 
+/** The reference of a text as a result file of the account: its hash and size. */
+export function textRef(text: string) {
+  const bytes = new TextEncoder().encode(text);
+  return { sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.byteLength };
+}
+/** Upload a text as a result file of this account. A failure is an error. */
+export async function uploadTextTo(account: Account, text: string) {
+  const bytes = new TextEncoder().encode(text), ref = textRef(text);
+  await clientOf(account).transfer(`/api/cli/result-files/${ref.sha256}`, bytes);
+  return ref;
+}
+/** Link finished cells of this account's version. A failure is an error, with the account's status. */
+export async function linkCellsTo(account: Account, cells: Array<Record<string, unknown>>) {
+  await sendAgain(() => clientOf(account).request(`/api/cli/comparisons/${account.comparison_id}/versions/${account.version_number}/cells`, 'POST', { cells }));
+}
+
 /**
  * The page's literal record of one version (compare-literal.ts): what the comparison does, literally, where it could be
  * wrong, and the counts per item. It replaces the version's record at any stage; a failed send prints one line.

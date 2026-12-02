@@ -192,14 +192,14 @@ export function itemWords(message: string): Map<string, string> {
   return out;
 }
 /** What a measure printed, read as {score, items}. An item's ID is its id, item or question. */
-function printedItems(printed: string | undefined): { score: number | null; items: Array<{ id: string; expected: string | null; given: string | null; right: boolean; unsure: boolean }> | null; key: string | null } {
+function printedItems(printed: string | undefined): { score: number | null; items: Array<{ id: string; expected: string | null; given: string | null; right: boolean; scored: boolean; unsure: boolean }> | null; key: string | null } {
   const value = printed ? json(printed) : null;
   if (!value || typeof value !== 'object') return { score: null, items: null, key: null };
   const score = typeof value.score === 'number' ? value.score : null;
   if (!Array.isArray(value.items)) return { score, items: null, key: null };
   const key = ['id', 'item', 'question'].find(k => value.items.some((item: any) => item && item[k] !== undefined)) ?? null;
   if (!key) return { score, items: null, key: null };
-  return { score, key, items: value.items.map((item: any) => ({ id: String(item[key]), expected: item.expected ?? null, given: item.given ?? null, right: item.right === true, unsure: item.unsure === true })) };
+  return { score, key, items: value.items.map((item: any) => ({ id: String(item[key]), expected: item.expected ?? null, given: item.given ?? null, right: item.right === true, scored: item.right !== null, unsure: item.unsure === true })) };
 }
 /** Whether a line of a correction is about an item: it starts with the item's noun and number ("Question 11 …"). */
 const aboutItem = (noun: string, id: string) => new RegExp(`^\\s*(?:${noun === 'id' ? '' : `${noun}\\s+`})${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'im');
@@ -366,7 +366,8 @@ function itemTable(ctx: Context): PerItem | null {
     for (const item of read.items) {
       if (!ids.includes(item.id)) ids.push(item.id);
       const cell = point.get(item.id) ?? { wrong: 0, of: 0 };
-      cell.of++; if (!item.right) cell.wrong++;
+      // An item that the measure did not score ("right": null) is no answer: it counts neither as right nor as wrong.
+      if (item.scored) { cell.of++; if (!item.right) cell.wrong++; }
       point.set(item.id, cell);
     }
   }
@@ -815,7 +816,7 @@ function scoredExample(ctx: Context, perItem: PerItem | null): Artifact | null {
     const rows = ids.map((id: string) => {
       const expected = read[0].items!.find((i: any) => i.id === id)!.expected ?? '';
       const w = words.find(x => x.id === id)?.words;
-      return [`${id}${w ? ` ${one(w, 80)}` : ''}`, expected, ...read.map((r: any) => { const i = r.items.find((x: any) => x.id === id); return i?.right ? 'right' : `${i?.given ?? 'no answer'}${i?.unsure ? ' (unsure)' : ''}`; })];
+      return [`${id}${w ? ` ${one(w, 80)}` : ''}`, expected, ...read.map((r: any) => { const i = r.items.find((x: any) => x.id === id); return i?.right ? 'right' : i && !i.scored ? 'not scored' : `${i?.given ?? 'no answer'}${i?.unsure ? ' (unsure)' : ''}`; })];
     });
     rows.push(['Score', '', ...read.map((r: any) => { const right = r.items.filter((i: any) => i.right).length; return `${right}/${r.items.length} = ${fixed2(r.score)}`; })]);
     return { name: `${ctx.name(input)}${at !== null ? ` at checkpoint ${at}` : ''}: each ${perItem.noun} that an arm got wrong`, table: { columns: [capital(perItem.noun), 'Right answer', ...ctx.plan.arms.map((a: any) => `${ctx.label(a.name)} gave`)], rows } };

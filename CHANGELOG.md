@@ -1,3 +1,9 @@
+# Unreleased
+
+- **A comparison's page lists what went wrong.** A grade now sends what each code measure printed for its items (`{"items": [{"id", "expected", "given", "right", "note"}]}`), and a run sends its final result. The page lists, for each measure, every item with a wrong answer: the right answer beside what each arm gave in each run, with a link to the run. `note` says why in a few words; the page groups the wrong answers that share a note. Every measure can print items, not only the main measure.
+- **Not scored.** `"right": null` on an item, or `{"score": null, "reason": WHY}` for a run, means the measure did not score it. The page says "not scored" with the reason. The run or item is left out of the number and of the counts per item; it never counts as 0 or as wrong.
+- `method publish NAME.compare --records` sends this computer's kept records of a comparison that has run to its page again. It saves no version, runs no agent and grades nothing again. Use it once for a comparison that ran with an older CLI. It needs a Method server that takes items (the release after 2 December 2026).
+
 # 0.41.0
 
 - **Parent and child Methods.** A child file names its parent with `extends: PATH` (relative to the child) and fills the parent's declared `params:` (`{{params.NAME}}` in text, or as a whole value; a text param can come from a file with `{file: PATH}`). Maps merge key by key with the child winning; lists replace unless written `{append: [...]}`; `null` removes a key. A child step entry patches the parent step (`prompt:` replaces its `do.prompt`), `replace: true` replaces it, a new step needs `insert_after:` or `insert_before:`, and `remove_steps:` removes parent steps. A parent with unfilled params is `abstract: true` and cannot run, be tested or be published by itself. Chains (parent, child, grandchild) work; cycles, a missing parent, an unknown step or param, and an unfilled param are errors that name the file, the key and what to do.
