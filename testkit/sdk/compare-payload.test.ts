@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 
 // What a comparison sends to the account: the spec of each version and each stage, captured in place of the account.
 const sent = vi.hoisted(() => ({ specs: [] as any[], stages: [] as any[], cells: [] as any[], plans: [] as any[][], linked: new Set<string>(),
-  again: [] as any[], files: new Set<string>(), refuse: new Set<string>(), uploads: 0 }));
+  again: [] as any[], files: new Set<string>(), refuse: new Set<string>(), uploads: 0,
+  save: null as null | ((folder: string) => unknown) }));
 // Saving a run to the account: refused (as a frozen copy's save was before SDK 0.22.3) while saving.fail is true.
 const saving = vi.hoisted(() => ({ fail: false, finished: [] as string[] }));
 vi.mock('../../packages/sdk/src/versions.js', async original => ({ ...(await original() as any),
@@ -33,7 +34,7 @@ vi.mock('../../packages/sdk/src/compare-account.js', async original => {
   const real: any = await original();
   const hash = (text: string) => ({ sha256: createHash('sha256').update(text).digest('hex'), bytes: Buffer.byteLength(text) });
   return { ...real,
-    saveComparison: async (_folder: string, _id: string, _name: string, spec: unknown) => { sent.specs.push(spec); return null; },
+    saveComparison: async (folder: string, _id: string, _name: string, spec: unknown) => { sent.specs.push(spec); return sent.save ? sent.save(folder) : null; },
     sendStage: async (_folder: string, update: unknown) => { sent.stages.push(update); },
     // The account answers the keys that it has not linked yet.
     sendPlan: async (folder: string, cells: any[]) => {
@@ -58,7 +59,7 @@ const { compareStage, compileComparison, delivery, fullChecking, gradeDetail, me
 const roots: string[] = [];
 const deliver = delivery.deliver, fullCheck = fullChecking.check;
 beforeEach(() => { fullChecking.check = async () => ({ ok: true, line: '' }); });
-afterEach(() => { delete process.env.METHOD_ACCOUNT; delivery.deliver = deliver; fullChecking.check = fullCheck; for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { sent.save = null; delete process.env.METHOD_ACCOUNT; delivery.deliver = deliver; fullChecking.check = fullCheck; for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 it('sends the account the spec with who decided each value, Method\'s rules and the judge, and each trial with what each learner received and the noise', async () => {
   const root = mkdtempSync(join(tmpdir(), 'method-compare-payload-'));
@@ -318,4 +319,101 @@ const n=JSON.parse(readFileSync(input,'utf8')).n,right=output===n*2;console.log(
   // A comparison that never ran here has nothing to send.
   writeFileSync(join(root, 'new.compare'), readFileSync(file, 'utf8'));
   await expect(publishComparison(['publish', join(root, 'new.compare'), '--records'])).rejects.toThrow(/has no records to send/);
+}, 600_000);
+
+it('method regrade NAME.compare grades the kept runs again with a changed measure under another build, as a new version, and runs no agent', async () => {
+  const { comparisonBuild } = await import('../../packages/sdk/src/compare-build.js');
+  const { regradeComparison } = await import('../../packages/sdk/src/compare.js');
+  const build = comparisonBuild.current;
+  const root = mkdtempSync(join(tmpdir(), 'method-compare-regrade-'));
+  roots.push(root);
+  for (const [arm, factor] of [['a', 1], ['b', 2]] as const) {
+    mkdirSync(join(root, arm));
+    writeFileSync(join(root, arm, 'agent.method'), JSON.stringify({ format: 'method/3.4', name: `Agent ${arm}`, goal: 'Answer.', inputs: { n: { type: 'number' } },
+      steps: { answer: { in: { n: 'inputs.n' }, do: { kind: 'run', runtime: 'node', entrypoint: 'answer.mjs' }, out: { value: { type: 'number' } } } }, result: 'value' }));
+    writeFileSync(join(root, arm, 'answer.mjs'), `import{readFileSync,appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(join(root, 'ran'))},'x');const{n}=JSON.parse(readFileSync(0,'utf8'));console.log(JSON.stringify({value:n*${factor}}))`);
+  }
+  const measure = (answer: string) => `import{readFileSync,appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(join(root, 'graded'))},'x');const{input,output}=JSON.parse(readFileSync(0,'utf8'));
+const n=JSON.parse(readFileSync(input,'utf8')).n,right=output===n*2,answer=${answer};console.log(JSON.stringify({score:right?1:0,items:[{id:'Number '+n,expected:answer(n*2),given:answer(output),right}]}))`;
+  writeFileSync(join(root, 'double.mjs'), measure('v=>String(v)'));
+  mkdirSync(join(root, 'inputs'));
+  for (const [id, n] of [['one', 1], ['two', 2]] as const) writeFileSync(join(root, 'inputs', `${id}.json`), JSON.stringify({ n }));
+  const file = join(root, 'numbers.compare');
+  writeFileSync(file, JSON.stringify({ question: 'Which agent doubles the number?', arms: { a: 'a/agent.method', b: 'b/agent.method' }, difference: 'The factor.',
+    inputs: ['inputs/one.json', 'inputs/two.json'], measure: { name: 'double', code: 'double.mjs' }, rule: { margin: 0.1, min_runs: 1 }, runs: 2 }));
+  try {
+    // The comparison runs with one build: two runs of each arm on each input, graded with answers as text.
+    const { inputs, folder } = await compileComparison(file);
+    writeFileSync(join(folder, 'account.json'), JSON.stringify({ server: 'https://app.example.test', config_dir: root, account: 'user_legal:org_legal', cache_dir: root, comparison_id: `cmp_${'e'.repeat(32)}`, version_number: 1, stage: 'draft', url: 'https://app.example.test/comparisons/cmp', spec_digest: '' }));
+    const comparison = JSON.parse(readFileSync(inputs, 'utf8')).comparison;
+    sent.linked.clear(); sent.cells.length = 0; sent.stages.length = 0;
+    const planned = await compareStage('trial_plan', { comparison });
+    const runs: string[] = [];
+    for (const cell of planned.trial_cells as string[]) runs.push((await compareStage('trial_cell', { cell })).trial_run as string);
+    for (const item of (await compareStage('trial_gather', { comparison, trial_runs: runs, trial_done: planned.trial_done })).trial_graded as string[]) await compareStage('trial_grade', { item });
+    const first = sent.plans.at(-1)!, keys = (plan: any[], kind: string) => plan.filter(p => p.kind === kind).map(p => p.key).sort();
+    expect(keys(first, 'run')).toHaveLength(8);
+    const ran = readFileSync(join(root, 'ran'), 'utf8'), graded = readFileSync(join(root, 'graded'), 'utf8'), specs = sent.specs.length;
+
+    // Later, a newer build of the Method code, and the measure now prints each answer as a table.
+    comparisonBuild.current = () => 'a-newer-build';
+    // The account saves a changed file as a new draft version, and answers the same version for the same file.
+    const account = JSON.parse(readFileSync(join(folder, 'account.json'), 'utf8')), versions: string[] = [];
+    const save = (stage?: string) => (target: string) => {
+      const spec = JSON.stringify(sent.specs.at(-1));
+      if (!versions.includes(spec)) versions.push(spec);
+      const saved = { ...account, version_number: versions.indexOf(spec) + 2, stage: stage ?? 'draft' };
+      writeFileSync(join(target, 'account.json'), JSON.stringify(saved));
+      return saved;
+    };
+    // Without the save, nothing is graded: the grades would go to the version that ran.
+    await expect(regradeComparison(['regrade', file])).rejects.toThrow(/could not be saved in its workspace, so nothing was graded again/);
+    expect(readFileSync(join(root, 'graded'), 'utf8')).toBe(graded);
+    sent.specs.pop();
+    sent.save = save();
+    writeFileSync(join(root, 'double.mjs'), measure('v=>({columns:["Number"],rows:[[v]]})'));
+    sent.cells.length = 0; sent.stages.length = 0;
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    let printed = '';
+    try { await regradeComparison(['regrade', file]); printed = out.mock.calls.map(call => String(call[0])).join(''); } finally { out.mockRestore(); }
+    expect(JSON.parse(printed)).toMatchObject({ version_number: 2, graded_again: { runs: 8, grades: 8, agents_run: 0 }, answer: expect.stringContaining('Agent b') });
+    // No agent ran. Each run was graded once more.
+    expect(readFileSync(join(root, 'ran'), 'utf8')).toBe(ran);
+    expect(readFileSync(join(root, 'graded'), 'utf8')).toHaveLength(graded.length + 8);
+    // The new version plans the same run cells and new grade cells, and says which build ran and which graded.
+    const second = sent.plans.at(-1)!;
+    expect(keys(second, 'run')).toEqual(keys(first, 'run'));
+    expect(keys(second, 'grade').some(key => keys(first, 'grade').includes(key))).toBe(false);
+    expect(sent.specs).toHaveLength(specs + 1);
+    expect(sent.specs.at(-1).method_rules.at(-1).text).toMatch(/^Execution build: (?!a-newer-build)\w+\. The runs of this version are the kept runs of that build; no agent ran again\. Its measures graded them again with build a-newer-build \(method regrade\)\.$/);
+    expect(sent.stages.map(stage => stage.stage)).toEqual(['trial', 'running', 'done']);
+    expect(sent.stages.at(-1).decision).toMatchObject({ arm: 'b' });
+    const grade = sent.cells.find(cell => cell.key === second.find(p => p.kind === 'grade' && p.arm === 'a' && p.input === 'inputs/one.json' && p.repeat === 0)!.key);
+    expect(grade).toMatchObject({ measures: { double: 0 }, items: { double: [{ id: 'Number 1', expected: '{"columns":["Number"],"rows":[[2]]}', given: '{"columns":["Number"],"rows":[[1]]}', right: false }] } });
+
+    // The same file again: the account answers the version that is done, and nothing is graded.
+    sent.save = save('done');
+    await expect(regradeComparison(['regrade', file])).rejects.toThrow(/is graded already: no measure and no expected answer changed since/);
+    expect(readFileSync(join(root, 'graded'), 'utf8')).toHaveLength(graded.length + 8);
+    sent.specs.pop();
+    sent.save = save();
+    // A changed arm is refused before anything is saved: its kept runs are runs of another agent.
+    const answer = readFileSync(join(root, 'a', 'answer.mjs'), 'utf8');
+    writeFileSync(join(root, 'a', 'answer.mjs'), `${answer}\n// changed`);
+    await expect(regradeComparison(['regrade', file])).rejects.toThrow(/cannot be graded again from its kept runs\. The arm a changed since it ran\. method regrade runs no agent\. To test the change, run the comparison: method run numbers\.compare/);
+    expect(sent.specs).toHaveLength(specs + 1);
+    writeFileSync(join(root, 'a', 'answer.mjs'), answer);
+
+    // The file is prepared under the newer build (a publish, or a run that has not finished): the plan of the kept runs stays, and a regrade still finds them.
+    await compileComparison(file);
+    expect(JSON.parse(JSON.parse(readFileSync(inputs, 'utf8')).comparison).implementation).toBe('a-newer-build');
+    writeFileSync(join(root, 'double.mjs'), measure('v=>({columns:["Value"],rows:[[v]]})'));
+    const quiet = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try { await regradeComparison(['regrade', file]); } finally { quiet.mockRestore(); }
+    expect(keys(sent.plans.at(-1)!, 'run')).toEqual(keys(first, 'run'));
+    expect(readFileSync(join(root, 'ran'), 'utf8')).toBe(ran);
+    // A comparison that never ran here has nothing to grade again.
+    writeFileSync(join(root, 'new.compare'), readFileSync(file, 'utf8'));
+    await expect(regradeComparison(['regrade', join(root, 'new.compare')])).rejects.toThrow(/has no kept runs to grade again/);
+  } finally { comparisonBuild.current = build; }
 }, 600_000);

@@ -530,7 +530,7 @@ The page reads the file and the run's records, and writes first what the compari
 - Give each arm its starting instructions as a file (AGENTS.md, CLAUDE.md or the instructions file): the page quotes its lines.
 - Name new inputs and inputs asked again apart in `about_inputs.description`. The page compares each measured input's text with every teaching input's and lists each measured input that is a teaching input again.
 - After the exact findings, one model review reads the file's text and the facts that the page computed, and lists each claim of the file that a fact contradicts, such as a measure named for experts whose labels were made by crowd workers, with the claim and the fact quoted word for word. The page shows it apart, as found by a model review. It runs once for each record that `method publish` or a run stage sends, on the account's hosted model, and is kept for the same file and facts.
-- Let each measure print its items: {"score": N, "items": [{"question" or "id": ITEM, "expected": ..., "given": ..., "right": true or false, "note": WHY}]}. The page then lists, for each measure, every item with a wrong answer: the right answer beside what each arm gave in each run, with a link to the run. expected and given are short texts that a person can compare by eye, or tables when the answer has parts: {"fields": {"Vendor": "ACME"}, "columns": ["Property", "GL account", "Amount"], "rows": [["A1", "6100 Rent", "$65.32"]]}. fields are the parts the answer has once; each row is one line; write amounts as the reader reads them ("$65.32"). The page then shows the right answer beside the given one line by line, marks only the cells that differ, says the difference in words, and groups the wrong answers that differ in the same way. A table for given can carry "flag": a short label for an answer that needs attention ("Marked ready to post"); the page shows it in red on a wrong answer and counts it per arm. note is optional: why the answer is wrong, in a few words, the same words for the same cause ("dates in another format"), so the page groups the wrong answers that share a cause. Give a measure its own "right" for its own question; a measure that prints the same items as another is listed once. "right": null means the measure did not score that item for this run, and {"score": null, "reason": WHY} means it did not score the run (an arm whose record lacks the field, for example): the page says "not scored" with the reason, and the run is left out of the number, never counted as 0. The main measure's items also give the results per item. A correction line that starts with the item's word and number ("Question 11 …") counts as a correction on that item. For the right answers as a table and the shortcut scores, give each expected answer as {"labels": {ITEM: ANSWER}, "evidence": {ITEM: [TEXT, ...]}}. Without these forms the page says which parts it cannot show, and why.
+- Let each measure print its items: {"score": N, "items": [{"question" or "id": ITEM, "expected": ..., "given": ..., "right": true or false, "note": WHY}]}. The page then lists, for each measure, every item with a wrong answer: the right answer beside what each arm gave in each run, with a link to the run. expected and given are short texts that a person can compare by eye, or tables when the answer has parts: {"fields": {"Vendor": "ACME"}, "columns": ["Property", "GL account", "Amount"], "rows": [["A1", "6100 Rent", "$65.32"]]}. fields are the parts the answer has once; each row is one line; write amounts as the reader reads them ("$65.32"). The page then shows the right answer beside the given one line by line, marks only the cells that differ, says the difference in words, and groups the wrong answers that differ in the same way. A table for given can carry "flag": a short label for an answer that needs attention ("Marked ready to post"); the page shows it in red on a wrong answer and counts it per arm. note is optional: why the answer is wrong, in a few words, the same words for the same cause ("dates in another format"), so the page groups the wrong answers that share a cause. Give a measure its own "right" for its own question; a measure that prints the same items as another is listed once. "right": null means the measure did not score that item for this run, and {"score": null, "reason": WHY} means it did not score the run (an arm whose record lacks the field, for example): the page says "not scored" with the reason, and the run is left out of the number, never counted as 0. The main measure's items also give the results per item. A correction line that starts with the item's word and number ("Question 11 …") counts as a correction on that item. For the right answers as a table and the shortcut scores, give each expected answer as {"labels": {ITEM: ANSWER}, "evidence": {ITEM: [TEXT, ...]}}. Without these forms the page says which parts it cannot show, and why. When a measure or an expected answer changes after the comparison ran, grade the kept runs again with method regrade NAME.compare: it runs no agent and saves the result as a new version.
 
 A model of the first three parts, for the support-reply example below: "(1) After the support lead gives 20 corrections on 4 past tickets, which agent meets more checklist items on 3 new tickets: the Method agent or plain Claude Code? (2) Both: the same model, the same tools, no web, the same task for each ticket. Plain agent: plain-instructions.md, quoted line by line. Method agent: support-reply.method, its steps listed. (3) a. a new session with the ticket; b. the agent hands in work/reply.md; c. one correction, in the support lead's words (its source); d. the plain agent's instructions are edited by a separate session, and the Method agent's learner changes the Method behind the gate; e. the hidden checklists are never sent." Write so that a smart reader who is not a programmer can find the weak point from the page alone.
 
@@ -1450,6 +1450,31 @@ Example:
 ```sh
 method publish task.method --reason 'Shorter introduction'
 method publish replies.compare
+```
+
+## regrade
+
+Grade a comparison's kept runs again after a measure or an expected answer changed. It runs no agent.
+
+Usage:
+
+```sh
+method regrade NAME.compare
+```
+
+Arguments and defaults:
+Use it when a measure changes what it prints or how it scores, or an expected answer is corrected, and the runs themselves still answer the question. The runs are the ones this computer keeps from the last run of the comparison, whatever version of the CLI ran them. Each code measure reads each kept run again. A judge's marks and a person's marks are kept as they are. The result is a new version of the comparison in its workspace, with the same runs, the new grades and the decision by the same rule; its page says that the runs are kept runs and which build graded them. Refused, with the reason: an arm, an input or the number of runs changed since the runs (run the comparison to test that change); a judge measure is new or changed (a judge is a model); the comparison has a treatment; the runs did not finish on this computer; the new version cannot be saved in the comparison's workspace. When nothing changed, it says so: to send the kept records to the page again, use method publish NAME.compare --records.
+
+Result and changes:
+JSON: comparison_id, version_number, url, graded_again {runs, grades, agents_run: 0}, answer, next.
+
+Errors:
+Exit 1 with the reason when the kept runs do not answer the file as it is now, or the new version cannot be saved. Nothing is graded then.
+
+Example:
+
+```sh
+method regrade replies.compare
 ```
 
 ## judge

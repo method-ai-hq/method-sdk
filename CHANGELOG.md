@@ -1,3 +1,8 @@
+# Unreleased
+
+- `method regrade NAME.compare` grades a comparison's kept runs again after a measure or an expected answer changed, and saves the result as a new version. It runs no agent. The runs are the ones that this computer keeps, whatever CLI version ran them: before this, a new CLI version ran every arm again. Code measures run again; a judge's marks and a person's marks are kept. It is refused when an arm, an input or the number of runs changed, when a judge measure is new or changed, for a comparison with a treatment, and when the new version cannot be saved in the comparison's workspace.
+- A comparison that is prepared with a newer CLI keeps the plan of its finished runs (`inputs.kept.json`), so `method regrade` still finds them.
+
 # 0.42.0
 
 - **A comparison's page lists what went wrong.** A grade now sends what each code measure printed for its items (`{"items": [{"id", "expected", "given", "right", "note"}]}`), and a run sends its final result. The page lists, for each measure, every item with a wrong answer: the right answer beside what each arm gave in each run, with a link to the run. `note` says why in a few words; the page groups the wrong answers that share a note. Every measure can print items, not only the main measure.

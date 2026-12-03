@@ -1071,9 +1071,11 @@ export const feedbackWriting = {
  * The file is saved as a version of its comparison in the account, for the comparison page. A plain Claude Code or
  * Codex arm runs as the runtime's session step, in a room with the files that the Method arms get.
  */
-export async function compileComparison(file: string, options: { strict?: boolean } = {}) {
-  const implementation = comparisonBuild.current();
+export async function compileComparison(file: string, options: { strict?: boolean; regrade?: boolean } = {}) {
   const path = authoringPath(file), root = dirname(path);
+  // A regrade describes the kept runs, so it keeps the build that ran them: the run cells keep their keys.
+  const kept = options.regrade ? keptPlan(path) : null;
+  const implementation: string = kept?.implementation ?? comparisonBuild.current();
   const doc = readComparison(path);
   const gaps = comparisonGaps(doc);
   if (gaps.length && options.strict) throw Error(`${basename(path)} cannot be published. ${gaps.join(' ')}`);
@@ -1180,6 +1182,12 @@ export async function compileComparison(file: string, options: { strict?: boolea
   });
   const feedbackHash = events.some(e => e.feedback) ? sha(events.map(e => e.feedback?.hash ?? null)) : null;
   const checklists = Object.fromEntries(Object.entries(expected).map(([inputId, value]) => [inputId, checklistOf(value).map(item => ({ ...item, covered_by: item.covered_by.map(n => place.get(n) ?? n) }))]));
+  const measures = [measure(doc.measure, true), ...(doc.other_measures ?? []).map(m => measure(m, false))];
+  // A regrade is refused here, before anything goes to the account, when the kept runs do not answer the file.
+  if (kept) {
+    const problems = regradeProblems(kept, { checkpoints: doc.treatment ? doc.treatment.checkpoints : null, events, arms, inputs: doc.inputs.map(id => resolveInput(id)), learners: doc.runs, web, measures, judge, checklists });
+    if (problems.length) throw Error(`${basename(path)} cannot be graded again from its kept runs. ${problems.join(' ')} method regrade runs no agent. To test the change, run the comparison: method run ${basename(path)}`);
+  }
   // The page shows where each correction's words come from; the run's plan does not need it.
   const sourced = events.map(e => { const source = doc.treatment?.events[e.file_index - 1]?.source; return source ? { ...e, source } : e; });
   // The literal things that the page shows first, made with the run's own code from the compiled arms.
@@ -1194,7 +1202,9 @@ export async function compileComparison(file: string, options: { strict?: boolea
   }
   if (options.strict && shown?.errors.length) throw Error(`${basename(path)} cannot be published. ${shown.errors.join(' ')}`);
   const spec = await accountSpec(doc, root, arms, sourced, checklists, { model: models.shared, judge, device }, uploadSignedIn, shown?.exhibits ?? null);
-  spec.method_rules.push({ part: 'run_rules', text: `Execution build: ${implementation}. Cached results are reused only for this build of the Method code.` });
+  spec.method_rules.push({ part: 'run_rules', text: kept
+    ? `Execution build: ${implementation}. The runs of this version are the kept runs of that build; no agent ran again. Its measures graded them again with build ${comparisonBuild.current()} (method regrade).`
+    : `Execution build: ${implementation}. Cached results are reused only for this build of the Method code.` });
   // The approval holds for the definition, whether or not the inputs' content went up.
   const digest = sha({ ...spec, inputs: { ...spec.inputs, details: Object.fromEntries(Object.entries(spec.inputs.details).map(([key, d]) => [key, d.name])) } });
   writePrivateJson(join(folder, 'spec.json'), { spec_digest: digest });
@@ -1209,7 +1219,7 @@ export async function compileComparison(file: string, options: { strict?: boolea
     events, feedback_hash: feedbackHash,
     checkpoints: doc.treatment ? [...doc.treatment.checkpoints].sort((a, b) => a - b) : null,
     redesign: doc.treatment?.redesign ? [...new Set(doc.treatment.redesign)].sort((a, b) => a - b) : null, user_files: doc.user_files ?? [],
-    measures: [measure(doc.measure, true), ...(doc.other_measures ?? []).map(m => measure(m, false))],
+    measures,
     expected, checklists,
     rule: doc.rule, rule_sentence: ruleSentence(doc), learners: doc.runs,
     assumptions: assumptionsOf(doc), compare_root: root, web, judge, judge_method: judgeMethod, model: models.shared, names: doc.about_inputs?.names ?? {},
@@ -1222,8 +1232,54 @@ export async function compileComparison(file: string, options: { strict?: boolea
   const approval = { trial: !page || page.approved.trial || isTrialApproved(folder, digest), full_run: isApproved(folder, digest) || !!page?.approved.full_run, url: page?.url ?? account?.url ?? null };
   writeFileSync(methodPath, JSON.stringify(generatedMethod(doc, previousId, { cells: cellCount }, approval), null, 2) + '\n', { mode: 0o600 });
   const inputs = join(folder, 'inputs.json');
-  writePrivateJson(inputs, { comparison: JSON.stringify(plan), marks: JSON.stringify(readMarks(folder)) });
+  // A regrade leaves the kept plan in inputs.json until it ends, so a regrade that stopped starts again from the same runs.
+  if (!kept) {
+    // A plan of another build whose runs are all kept stays beside the new one: method regrade grades those runs again.
+    try { const before = JSON.parse(JSON.parse(readFileSync(inputs, 'utf8')).comparison); if (before.implementation !== implementation && everyRunKept(before)) writePrivateJson(join(folder, 'inputs.kept.json'), { comparison: JSON.stringify(before) }); } catch { /* no plan yet */ }
+    writePrivateJson(inputs, { comparison: JSON.stringify(plan), marks: JSON.stringify(readMarks(folder)) });
+  }
   return { method: methodPath, inputs, folder, plan, spec, account, page };
+}
+
+/** Every run of a plan without a treatment has its record in the comparison folder. */
+function everyRunKept(plan: Plan) {
+  try {
+    if (plan.checkpoints || plan.events?.length) return false;
+    const list = [...cells(plan, null, 'trial'), ...cells(plan, null, 'full')];
+    return list.length > 0 && list.every(cell => readRecord(plan.folder, cell.key));
+  } catch { return false; }
+}
+
+/** The plan whose runs this computer keeps: the one prepared last, or the one that an earlier build ran. */
+function keptPlan(path: string): Plan {
+  const folder = comparisonFolder(path), name = basename(path);
+  const plans = ['inputs.json', 'inputs.kept.json'].flatMap(file => { try { return [JSON.parse(JSON.parse(readFileSync(join(folder, file), 'utf8')).comparison)]; } catch { return []; } });
+  if (!plans.length) throw Error(`${name} has no kept runs to grade again: it has not run on this computer. Run it first: method run ${name}`);
+  const plan = plans.find(everyRunKept);
+  if (plan) return plan;
+  if (plans.some(p => p.checkpoints || p.events?.length)) throw Error(`${name} has a treatment. method regrade grades again only the runs of a comparison without a treatment. Run the comparison: method run ${name}`);
+  throw Error(`${name} has not finished its runs on this computer, so there is nothing to grade again. Finish it first: method run ${name}`);
+}
+
+/** Why the kept runs do not answer the file as it is now. Only the measures and the expected answers may change. */
+function regradeProblems(kept: Plan, plan: Plan): string[] {
+  const problems: string[] = [];
+  if (plan.checkpoints || plan.events.length) problems.push('The file now has a treatment.');
+  const names = (list: any[]) => list.map(item => item.name ?? item.id).join(', ');
+  if (names(kept.arms) !== names(plan.arms)) problems.push(`The arms changed (they ran as ${names(kept.arms)}).`);
+  else for (const arm of plan.arms) if (kept.arms.find((a: any) => a.name === arm.name).hash !== arm.hash) problems.push(`The arm ${arm.name} changed since it ran.`);
+  if (names(kept.inputs) !== names(plan.inputs)) problems.push('The list of inputs changed.');
+  else for (const input of plan.inputs) if (kept.inputs.find((i: any) => i.id === input.id).hash !== input.hash) problems.push(`The input ${input.id} changed since it ran.`);
+  if (kept.learners !== plan.learners) problems.push(`The number of runs changed (${kept.learners} ran).`);
+  if (!!kept.web !== !!plan.web) problems.push('What the arms may use changed.');
+  // A judge is a model: its marks are kept, never made again here.
+  const judge = (m: any) => JSON.stringify([m.rubric ?? null, m.checklist ?? null, m.covered ?? null]);
+  for (const m of plan.measures.filter((m: any) => !m.code && m.person === undefined)) {
+    const before = kept.measures.find((k: any) => k.name === m.name);
+    if (!before || judge(before) !== judge(m) || JSON.stringify(kept.judge ?? null) !== JSON.stringify(plan.judge ?? null) || sha(kept.checklists ?? null) !== sha(plan.checklists ?? null))
+      problems.push(`The measure ${m.name} is marked by a judge, and it is new or changed; a judge is a model.`);
+  }
+  return problems;
 }
 
 /**
@@ -1333,6 +1389,79 @@ async function sendRecordsAgain(file: string) {
     sent: { runs: count.runs, grades: count.grades, grades_with_items: count.with_items }, ...(left.length ? { left_out: left } : {}),
     next: count.with_items ? 'The page now lists each wrong answer with the right answer beside it. Give the user the link.'
       : 'No measure printed items, so the page cannot list the wrong answers one by one. A code measure prints them as {"score": N, "items": [{"id": ITEM, "expected": ..., "given": ..., "right": true or false}]}.' }, null, 2) + '\n');
+}
+
+/**
+ * `method regrade NAME.compare`: grade the kept runs again with the measures and the expected answers as the file has
+ * them now, and report the result as a new version of the comparison. It runs no agent: the runs are the kept runs of
+ * the build that ran them, whatever build grades them now. Only code measures run again. A judge's marks and a
+ * person's marks are kept as they are; a new or changed judge measure is refused (compileComparison). The arms, the
+ * inputs and the number of runs must be as they ran. A comparison with a treatment is refused.
+ */
+export async function regradeComparison(args: string[]) {
+  if (args.length !== 2 || !/\.compare$/i.test(args[1]!)) throw Error('Use method regrade NAME.compare. It grades the kept runs again with the measures and the expected answers as the file has them now, and saves the result as a new version. It runs no agent.');
+  const name = basename(authoringPath(args[1]!));
+  const inAccount = readAccount(comparisonFolder(authoringPath(args[1]!))) !== null;
+  const compiled = await compileComparison(args[1]!, { regrade: true });
+  const plan: Plan = JSON.parse(JSON.stringify(compiled.plan)), folder = compiled.folder;
+  // A comparison that is in a workspace is graded again only as a new version there: without the save, the grades would go to the version that ran.
+  const account = compiled.account;
+  if (!account && inAccount) throw Error(`The new version of ${name} could not be saved in its workspace, so nothing was graded again. Sign in (method login), check the connection, then: method regrade ${name}`);
+  if (account?.account) process.env.METHOD_ACCOUNT = account.account;
+  if (account?.stage === 'done') throw Error(`This version of ${name} is graded already: no measure and no expected answer changed since. To send its kept records to the page again: method publish ${name} --records`);
+  const trial = cells(plan, null, 'trial'), full = cells(plan, null, 'full');
+  const every = [...new Map([...trial, ...full].map(cell => [cell.key, cell])).values()];
+  const recordOf = (cell: Cell) => readRecord(folder, cell.key);
+  // The grade of a run links only to a run that the comparison's workspace has.
+  if (account) for (const cell of every) if (!savedHere(folder, cell.key)) await saveFinishedRun(cell, recordOf(cell));
+  // The kept grades of each run, newest first: a judge's marks come from them.
+  const judged = plan.measures.filter((m: any) => !m.code && m.person === undefined).map((m: any) => m.name as string);
+  const keptGrades = new Map<string, any[]>();
+  if (judged.length) for (const file of readdirSync(join(folder, 'cells')).filter(file => /^[a-f0-9]{64}\.json$/.test(file))) {
+    const record = readRecord(folder, file.slice(0, -5));
+    if (typeof record?.target === 'string') keptGrades.set(record.target, [...keptGrades.get(record.target) ?? [], { ...record, at: statSync(join(folder, 'cells', file)).mtimeMs }].sort((a, b) => b.at - a.at));
+  }
+  const marks = readMarks(folder);
+  const ready = (items: string[]) => items.map(text => {
+    const item = JSON.parse(text);
+    const own = item.measures.filter((m: any) => judged.includes(m.name));
+    if (own.length) {
+      const before = keptGrades.get(item.run.key)?.find(g => own.every((m: any) => typeof g.scores?.[m.name] === 'number' || g.scores?.[m.name] === null));
+      if (!before) throw Error(`${name} cannot be graded again: the judge's marks of ${item.run.arm} on ${item.run.input} are not kept on this computer. Run the comparison: method run ${name}`);
+      item.kept_judge = { scores: before.scores, noise_scores: before.noise_scores, verdicts: before.verdicts, seen: before.seen ?? null };
+    }
+    for (const m of item.measures.filter((m: any) => m.person !== undefined)) if (typeof item.marks[m.name] !== 'number')
+      throw Error(`${name} cannot be graded again: the measure ${m.name} has no mark for ${item.run.arm} on ${item.run.input}. Run the comparison: method run ${name}`);
+    return item;
+  });
+  const gradeAll = async (items: any[]) => {
+    const out: any[] = [];
+    for (let i = 0; i < items.length; i += 4) out.push(...await Promise.all(items.slice(i, i + 4).map(item => grade(item))));
+    return out;
+  };
+  // The trial's part: the start values and the noise check, as a run reports them.
+  const trialRuns = trial.map(recordOf);
+  const trialMissing = await sendPlan(folder, plannedCells(plan, trial));
+  await linkMissing(folder, trialRuns, trialMissing);
+  const trialGrades = await gradeAll(ready(gradeItems(plan, trialRuns, trial, {}, true, null, trialMissing)));
+  await trialCheck(plan, trialRuns, trialGrades, null);
+  await sendStage(folder, { stage: 'running' });
+  // The full run's part: every run, its grade, the decision.
+  const runs = [...new Map([...trialRuns, ...full.map(recordOf)].map(run => [run.key, run])).values()];
+  const missing = await sendPlan(folder, plannedCells(plan, full));
+  await linkMissing(folder, runs, missing);
+  const grades = await gradeAll(ready(gradeItems(plan, runs.filter(run => run.repeat < plan.learners), full, marks, false, null, missing)));
+  const result = decide(plan, grades, null, runs, noiseCheck(plan, [...trialGrades, ...grades]));
+  const minutes = Math.round(runs.reduce((sum, r) => sum + (r.duration_ms ?? 0), 0) / 60_000);
+  const usd = runs.length && runs.every(r => typeof r.cost_usd === 'number') ? runs.reduce((sum, r) => sum + r.cost_usd, 0) : null;
+  await sendStage(folder, { stage: 'done', decision: result.decision, received: accountReceived(result.received), cost_estimate: { minutes, runs: runs.length, usd } });
+  await sendRunLiteral(plan, { treated: null, runs, grades });
+  // From now on the kept plan is this one.
+  writePrivateJson(compiled.inputs, { comparison: JSON.stringify(plan), marks: JSON.stringify(marks) });
+  const now = readAccount(folder);
+  process.stdout.write(JSON.stringify({ ...(now ? { comparison_id: now.comparison_id, version_number: now.version_number, url: now.url } : {}),
+    graded_again: { runs: runs.length, grades: grades.length, agents_run: 0 }, answer: result.text,
+    next: now ? 'The comparison has a new version with these grades. Give the user the link.' : 'Not signed in: the grades are kept on this computer only.' }, null, 2) + '\n');
 }
 
 /**
@@ -2923,6 +3052,13 @@ async function grade(item: any) {
   for (const m of measures) {
     if (m.person !== undefined) { scores[m.name] = marks[m.name]; continue; }
     if (m.code) { const scored = await codeScore(m, run, expected); scores[m.name] = scored.score; printed[m.name] = scored.printed.slice(0, 20_000); continue; }
+    // method regrade: a judge's marks of this run are kept as they are; no judge reads the run again.
+    if (item.kept_judge) {
+      scores[m.name] = item.kept_judge.scores[m.name];
+      if (typeof item.kept_judge.noise_scores?.[m.name] === 'number') noise[m.name] = item.kept_judge.noise_scores[m.name];
+      for (const v of item.kept_judge.verdicts ?? []) if (!verdicts.some(o => o.criterion === v.criterion)) verdicts.push(v);
+      continue;
+    }
     const checklist: ChecklistItem[] = m.checklist ? context.checklist : m.rubric.map((text: string, i: number) => ({ id: `c${i + 1}`, text, covered_by: [] }));
     // A checklist is the expected answer itself; a rubric's judge also reads the expected answer.
     const result = await judged(run, context, checklist, m.checklist ? undefined : expected, entries);
@@ -2938,7 +3074,7 @@ async function grade(item: any) {
       verdicts.push({ criterion: i.text, verdict: v?.verdict ?? 'not_met', quote: quote ? quote.slice(0, 4000) : null, line: quoteLine(entries, quote) });
     }
   }
-  const seen = read === null ? null : [
+  const seen = read === null ? item.kept_judge?.seen ?? null : [
     `The judge (${context.judge?.model ?? `${context.judge?.agent === 'codex' ? 'Codex' : 'Claude Code'}'s default model`}) read in full: ${read.length ? read.join(', ') : 'no source files (the agent read none)'}.`,
     `The document that the judge marked${run.deliverable ? ` (${run.deliverable})` : ''}:\n${run.result === null || run.result === undefined ? '(not handed in)' : outputText(run.result)}`].join('\n\n');
   const record = { key: item.key, target: run.key, grader_version: item.grader_version, arm: run.arm, input: run.input, repeat: run.repeat, checkpoint: run.checkpoint,
