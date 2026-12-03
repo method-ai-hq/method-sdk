@@ -1,8 +1,9 @@
-# Unreleased
+# 0.42.0
 
 - **A comparison's page lists what went wrong.** A grade now sends what each code measure printed for its items (`{"items": [{"id", "expected", "given", "right", "note"}]}`), and a run sends its final result. The page lists, for each measure, every item with a wrong answer: the right answer beside what each arm gave in each run, with a link to the run. `note` says why in a few words; the page groups the wrong answers that share a note. Every measure can print items, not only the main measure.
 - **Not scored.** `"right": null` on an item, or `{"score": null, "reason": WHY}` for a run, means the measure did not score it. The page says "not scored" with the reason. The run or item is left out of the number and of the counts per item; it never counts as 0 or as wrong.
-- `method publish NAME.compare --records` sends this computer's kept records of a comparison that has run to its page again. It saves no version, runs no agent and grades nothing again. Use it once for a comparison that ran with an older CLI. It needs a Method server that takes items (the release after 2 December 2026).
+- `method publish NAME.compare --records` sends this computer's kept records of a comparison that has run to its page again. It saves no version, runs no agent and grades nothing again. Use it once for a comparison that ran with an older CLI. It needs a Method server that takes items (deployed 3 December 2026).
+- **Table answers.** A measure can print an item's `expected` and `given` as a table: `{"fields": {...}, "columns": [...], "rows": [[...]], "flag": "..."}`. The page shows the two tables side by side and marks only the cells that differ. Text answers still work.
 
 # 0.41.0
 
